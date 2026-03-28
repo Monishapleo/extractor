@@ -10,28 +10,52 @@ import org.springframework.web.multipart.MultipartFile;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-
+import com.google.cloud.vision.v1.*;
+import com.google.protobuf.ByteString;
 @Service
 public class SmartCompareService {
 
     public Map<String, Object> compare(MultipartFile excelFile, MultipartFile pdfFile) throws Exception {
 
         Map<String, String> pdfData = extractPdfFields(pdfFile);
+
+        if (pdfData.get("MAWB No") == null && pdfData.get("Invoice No") == null) {
+            return Map.of(
+                    "match", false,
+                    "message", "PDF parsing failed",
+                    "pdfData", pdfData
+            );
+        }
+
         List<Map<String, String>> excelRows = extractExcelRows(excelFile);
 
         // 🔥 Find matching row using MAWB + HAWB
         Map<String, String> matchedRow = excelRows.stream()
                 .filter(row ->
-                        normalize(row.get("mawb no")).equals(normalize(pdfData.get("MAWB No"))) &&
-                                normalize(row.get("hawb no")).equals(normalize(pdfData.get("HAWB No")))
+                        safeEquals(row.get("mawb no"), pdfData.get("MAWB No")) &&
+                                safeEquals(row.get("hawb no"), pdfData.get("HAWB No"))
                 )
                 .findFirst()
                 .orElse(null);
 
+        // 🔥 If MAWB+HAWB match fails → try invoice match
+        if (matchedRow == null) {
+            matchedRow = excelRows.stream()
+                    .filter(row -> {
+                        String thc = row.get("thc receipt no");
+                        String invoice = pdfData.get("Invoice No");
+                        return thc != null && invoice != null && thc.contains(invoice);
+                    })
+                    .findFirst()
+                    .orElse(null);
+        }
+
+// ❌ If still not found → then return error
         if (matchedRow == null) {
             return Map.of(
                     "match", false,
-                    "message", "No matching row found in Excel"
+                    "message", "No matching row found in Excel (even after invoice match)",
+                    "pdfData", pdfData
             );
         }
         String thcValue = matchedRow.get("thc receipt no");
@@ -52,7 +76,7 @@ public class SmartCompareService {
         match &= checkNumeric("Gross Weight", matchedRow.get("gross weight"), pdfData.get("Gross Weight"), mismatches);
 
         return Map.of(
-                "match", match,
+                "match", match && invoiceMatch,
                 "invoiceMatch", invoiceMatch,
                 "mismatches", mismatches,
                 "matchedRow", matchedRow,
@@ -157,7 +181,6 @@ public class SmartCompareService {
             }
 
             rows.add(rowData);
-            rows.add(rowData);
         }
 
         workbook.close();
@@ -174,18 +197,15 @@ public class SmartCompareService {
     // 📄 PDF Extraction
     private Map<String, String> extractPdfFields(MultipartFile file) throws Exception {
 
-        PDDocument document = PDDocument.load(file.getInputStream());
-        PDFTextStripper stripper = new PDFTextStripper();
-        String text = stripper.getText(document);
-        document.close();
-
+        String text = extractText(file.getBytes());
+        System.out.println("OCR TEXT:\n" + text);
         Map<String, String> data = new HashMap<>();
 
-        data.put("MAWB No", extract(text, "AWB No\\s*:?\\s*(\\d+)"));
-        data.put("HAWB No", extract(text, "HAWB No\\s*:?\\s*(\\d+)"));
-        data.put("BOE No", extract(text, "BOE No\\s*:?\\s*(\\d+)"));
-        data.put("Gross Weight", extract(text, "Total Weight\\s*:?\\s*(\\d+\\.?\\d*)"));
-        data.put("Invoice No", extract(text, "Invoice No\\s*:?\\s*(\\S+)"));
+        data.put("MAWB No", extract(text, "(?i)a[w8]b\\s*no[^0-9]*(\\d+)"));
+        data.put("HAWB No", extract(text, "(?i)hawb\\s*no[^0-9]*(\\d+)"));
+        data.put("BOE No", extract(text, "(?i)boe\\s*no[^0-9]*(\\d+)"));
+        data.put("Gross Weight", extract(text, "(?i)(total|gross)\\s*weight[^0-9]*(\\d+\\.?\\d*)"));
+        data.put("Invoice No", extract(text, "(?i)invoice\\s*no[^A-Z0-9]*([A-Z0-9]+)"));
 
         return data;
     }
@@ -239,5 +259,31 @@ public class SmartCompareService {
         b = b.replaceFirst("^0+", "");
 
         return a.equals(b);
+    }
+
+
+    public String extractText(byte[] fileBytes) throws Exception {
+
+        Image img = Image.newBuilder()
+                .setContent(ByteString.copyFrom(fileBytes))
+                .build();
+
+        Feature feat = Feature.newBuilder()
+                .setType(Feature.Type.TEXT_DETECTION)
+                .build();
+
+        AnnotateImageRequest request =
+                AnnotateImageRequest.newBuilder()
+                        .addFeatures(feat)
+                        .setImage(img)
+                        .build();
+
+        try (ImageAnnotatorClient client = ImageAnnotatorClient.create()) {
+
+            BatchAnnotateImagesResponse response =
+                    client.batchAnnotateImages(List.of(request));
+
+            return response.getResponses(0).getFullTextAnnotation().getText();
+        }
     }
 }
